@@ -41,3 +41,7 @@ int main() {
 ```
 
 Full guide: [sdk/INTEGRATION.md](../INTEGRATION.md).
+
+For an installed-mode loader app, copy `authv4.hpp` and
+`authris_guard.hpp`, follow [sdk/GUARD.md](../GUARD.md), and run
+`authris guard check <app.exe>` before upload. See `guard_example.cpp`.
