@@ -29,6 +29,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <functional>
 #include <map>
@@ -93,6 +94,28 @@ namespace detail {
 inline std::string env_value(const char* name) {
   const char* value = std::getenv(name);
   return value ? value : "";
+}
+
+// Elevation fallback: an elevated child started via ShellExecuteEx/runas
+// from a non-elevated loader does not reliably inherit custom env vars,
+// so the loader also passes the lease as --authris-launch-lease=<lease>.
+inline std::string lease_from_command_line() {
+#ifdef _WIN32
+  const char* cmd = GetCommandLineA();
+  if (!cmd) return "";
+  static const char kMarker[] = "--authris-launch-lease=";
+  const char* hit = std::strstr(cmd, kMarker);
+  if (!hit) return "";
+  hit += sizeof(kMarker) - 1;
+  const char* end = hit;
+  while (*end && *end != ' ' && *end != '\t' && *end != '"' && *end != '\r' &&
+         *end != '\n') {
+    ++end;
+  }
+  return end > hit ? std::string(hit, end) : std::string();
+#else
+  return "";
+#endif
 }
 
 inline std::string trim_trailing_slash(std::string value) {
@@ -367,6 +390,7 @@ class Session {
     }
 
     std::string lease = detail::env_value("AUTHRIS_LAUNCH_LEASE");
+    if (lease.empty()) lease = detail::lease_from_command_line();
     if (lease.empty()) throw GuardError("This app must be launched by Authris");
 
     std::string build_sha256;
