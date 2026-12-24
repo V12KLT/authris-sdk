@@ -11,12 +11,15 @@
 //
 // Move product data that makes the build useful — offsets, decryption
 // material, feature tables and other build-specific constants — into an
-// Authris project File and fetch it with FeaturePack(). That file is returned
-// encrypted to this individual runtime session. The SDK cannot stop a
-// determined owner of the machine patching local code; its purpose is to keep
-// the shipped EXE non-functional without a currently authorized session.
+// Authris project File and fetch it with FeaturePack(), or install an AGRP
+// runtime pack with LoadRuntimePack(). Copy authris_runtime_pack.hpp next to
+// this header. That file is returned encrypted to this individual runtime
+// session. The SDK cannot stop a determined owner of the machine patching
+// local code; its purpose is to keep the shipped EXE non-functional without
+// a currently authorized session and its server-held runtime data.
 
 #include "authv4.hpp"
+#include "authris_runtime_pack.hpp"
 
 #include <openssl/crypto.h>
 #include <openssl/ecdh.h>
@@ -404,7 +407,16 @@ class Session {
     if (session.session_key_.size() != 32) throw GuardError("Invalid SDK session key");
     session.runtime_token_ = result.get_str("runtime_token");
     session.expires_in_ = result.get_num("expires_in");
+    session.heartbeat_interval_ = result.get_num("heartbeat_interval");
+    if (session.heartbeat_interval_ < 5 || session.heartbeat_interval_ > 300) {
+      session.heartbeat_interval_ = 30;
+    }
+    session.idle_timeout_ = result.get_num("idle_timeout");
+    if (session.idle_timeout_ < session.heartbeat_interval_ || session.idle_timeout_ > 3600) {
+      session.idle_timeout_ = 180;
+    }
     session.driver_required_ = result.get_bool("driver_required");
+    session.last_authorized_ms_.store(MonotonicMs());
     if (session.runtime_token_.size() != 64) throw GuardError("Invalid SDK runtime token");
     return session;
   }
@@ -425,27 +437,65 @@ class Session {
   void Shutdown() {
     stop_heartbeat_ = true;
     if (heartbeat_thread_.joinable()) heartbeat_thread_.join();
+    if (!runtime_token_.empty() || !session_key_.empty()) {
+      runtime_pack::ClearGlobal();
+    }
     if (!session_key_.empty()) OPENSSL_cleanse(session_key_.data(), session_key_.size());
     if (!runtime_token_.empty()) OPENSSL_cleanse(runtime_token_.data(), runtime_token_.size());
     session_key_.clear();
     runtime_token_.clear();
+    last_authorized_ms_.store(0);
   }
 
   bool DriverRequired() const { return driver_required_; }
   long long ExpiresIn() const { return expires_in_; }
+  long long HeartbeatInterval() const { return heartbeat_interval_; }
+  long long IdleTimeout() const { return idle_timeout_; }
+
+  // True only while exchange/heartbeat evidence is fresh. Gate every
+  // protected feature on this (or RequireAuthorized), not merely on a
+  // successful process start.
+  bool Authorized() const {
+    if (runtime_token_.size() != 64 || session_key_.size() != 32) return false;
+    const long long last = last_authorized_ms_.load();
+    if (!last) return false;
+    long long grace = heartbeat_interval_ * 4;
+    if (grace < 90) grace = 90;
+    if (grace > idle_timeout_) grace = idle_timeout_;
+    return MonotonicMs() - last <= grace * 1000;
+  }
+
+  void RequireAuthorized() const {
+    if (!Authorized()) throw GuardError("SDK authorization is no longer fresh");
+  }
 
   void Heartbeat() {
+    if (runtime_token_.size() != 64) throw GuardError("SDK session is not authorized");
     authv4::JsonBuilder payload;
     payload.add_str("build_sha256", build_sha256_);
     authv4::Json result = request_json("/v1/sdk/heartbeat", payload.str(), runtime_token_);
     if (!result.get_bool("ok")) throw GuardError("SDK heartbeat failed");
+    if (result.get_num("expires_in") > 0) expires_in_ = result.get_num("expires_in");
+    if (result.get_num("heartbeat_interval") >= 5 && result.get_num("heartbeat_interval") <= 300) {
+      heartbeat_interval_ = result.get_num("heartbeat_interval");
+    }
+    if (result.get_num("idle_timeout") >= heartbeat_interval_ && result.get_num("idle_timeout") <= 3600) {
+      idle_timeout_ = result.get_num("idle_timeout");
+    }
+    last_authorized_ms_.store(MonotonicMs());
+  }
+
+  void StartHeartbeat(std::function<void(const std::string&)> on_failure) {
+    StartHeartbeat(std::chrono::seconds(heartbeat_interval_), std::move(on_failure));
   }
 
   void StartHeartbeat(std::chrono::seconds interval,
                       std::function<void(const std::string&)> on_failure) {
     if (heartbeat_thread_.joinable()) return;
+    if (interval.count() < 5) interval = std::chrono::seconds(5);
     stop_heartbeat_ = false;
     heartbeat_thread_ = std::thread([this, interval, on_failure]() {
+      std::string last_error = "SDK heartbeat failed";
       while (!stop_heartbeat_) {
         for (auto waited = std::chrono::milliseconds(0);
              waited < interval && !stop_heartbeat_; waited += std::chrono::milliseconds(100)) {
@@ -455,14 +505,19 @@ class Session {
         try {
           Heartbeat();
         } catch (const std::exception& e) {
-          if (on_failure) on_failure(e.what());
-          break;
+          last_error = e.what();
+          if (!Authorized()) {
+            runtime_pack::ClearGlobal();
+            if (on_failure) on_failure(last_error);
+            break;
+          }
         }
       }
     });
   }
 
   Bytes FeaturePack(const std::string& name) {
+    RequireAuthorized();
     std::string expected_sha;
     Bytes body = request_binary("/v1/sdk/feature-pack",
                                  "{\"name\":\"" + authv4::json_escape(name) + "\"}",
@@ -476,9 +531,23 @@ class Session {
     return plain;
   }
 
+  // Fetch and install server-held constants/cipher programs. Without this
+  // pack, generated server-backed offsets remain zero and ciphers return 0.
+  const runtime_pack::Pack& LoadRuntimePack(const std::string& name) {
+    Bytes plain = FeaturePack(name);
+    std::string error;
+    if (!runtime_pack::LoadGlobal(plain, error)) {
+      runtime_pack::ClearGlobal();
+      throw GuardError("Runtime pack rejected: " + error);
+    }
+    if (!plain.empty()) OPENSSL_cleanse(plain.data(), plain.size());
+    return runtime_pack::Global();
+  }
+
   // Ion-only server gate: this throws unless the launch lease came from the
   // configured Ion loader/app and the server has the matching driver build.
   Bytes FetchDriver() {
+    RequireAuthorized();
     std::string expected_sha;
     Bytes body = request_binary("/v1/sdk/driver", "{}", runtime_token_, &expected_sha);
     std::string aad = "AUTHRIS-DRIVER-v1\n" + cfg_.loader_id + "\n" + cfg_.app_id +
@@ -493,16 +562,26 @@ class Session {
  private:
   Session() = default;
 
+  static long long MonotonicMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
+
   void MoveFrom(Session& other) noexcept {
     cfg_ = std::move(other.cfg_);
     runtime_token_ = std::move(other.runtime_token_);
     session_key_ = std::move(other.session_key_);
     build_sha256_ = std::move(other.build_sha256_);
     expires_in_ = other.expires_in_;
+    heartbeat_interval_ = other.heartbeat_interval_;
+    idle_timeout_ = other.idle_timeout_;
     driver_required_ = other.driver_required_;
+    last_authorized_ms_.store(other.last_authorized_ms_.load());
     stop_heartbeat_ = other.stop_heartbeat_.load();
     other.expires_in_ = 0;
     other.driver_required_ = false;
+    other.last_authorized_ms_.store(0);
   }
 
   detail::HttpResponse request_raw(const std::string& path,
@@ -593,7 +672,10 @@ class Session {
   Bytes session_key_;
   std::string build_sha256_;
   long long expires_in_ = 0;
+  long long heartbeat_interval_ = 30;
+  long long idle_timeout_ = 180;
   bool driver_required_ = false;
+  std::atomic<long long> last_authorized_ms_{0};
   std::atomic<bool> stop_heartbeat_{true};
   std::thread heartbeat_thread_;
 };
