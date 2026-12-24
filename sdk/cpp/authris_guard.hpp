@@ -382,7 +382,7 @@ class Session {
     if (cfg.loader_id.empty()) cfg.loader_id = detail::env_value("AUTHRIS_LOADER_ID");
     if (cfg.app_id.empty()) cfg.app_id = detail::env_value("AUTHRIS_APP_ID");
     if (cfg.loader_api_url.empty()) cfg.loader_api_url = detail::env_value("AUTHRIS_API_BASE");
-    if (cfg.loader_api_url.empty()) cfg.loader_api_url = "https://loader.authris.cc";
+    if (cfg.loader_api_url.empty()) cfg.loader_api_url = "https://authris-loader-production.up.railway.app";
     cfg.loader_api_url = detail::trim_trailing_slash(cfg.loader_api_url);
     if (cfg.loader_id.empty() || cfg.app_id.empty() || cfg.project_id.empty() ||
         cfg.loader_identity_public_hex.size() != 128) {
